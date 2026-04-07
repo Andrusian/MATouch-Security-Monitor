@@ -1,0 +1,25 @@
+[Unit]
+Description=MaTouch Security Monitor Image Server
+After=network.target
+# If you have an NFS or external mount for /h, add it here:
+# After=network.target mnt-h.mount
+
+[Service]
+Type=simple
+User=dave
+WorkingDirectory=/home/dave/matouch-security-server
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=matouch-security
+
+# Give it a moment on shutdown to drain in-flight requests
+TimeoutStopSec=10
+
+# Optional: limit memory in case of runaway ffmpeg processes
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
