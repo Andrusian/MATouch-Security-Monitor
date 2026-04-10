@@ -277,17 +277,20 @@ function captureRtspFrame(ip, stream = 'sub') {
     const url = `rtsp://${RTSP_USER}:${RTSP_PASS}@${ip}/h264Preview_01_${stream}`;
 
     // ffmpeg args:
-    //  -rtsp_transport tcp     use TCP (more reliable on LAN, avoids UDP fragmentation)
-    //  -stimeout 4000000       socket timeout 4s (microseconds)
-    //  -i <url>                input
-    //  -vframes 1              capture exactly one frame
-    //  -q:v 3                  JPEG quality (1=best, 31=worst; 3 is high quality)
-    //  -f image2               force image muxer
-    //  pipe:1                  output to stdout
+    //  -loglevel warning         show warnings/errors but not verbose info
+    //  -rtsp_transport tcp       use TCP (reliable on LAN, no UDP fragmentation)
+    //  -timeout 4000000          AVOption: socket I/O timeout in microseconds (4s)
+    //                            Must come BEFORE -i as an input AVOption.
+    //                            (-stimeout was the old name; current ffmpeg uses -timeout)
+    //  -i <url>                  input
+    //  -vframes 1                capture exactly one frame
+    //  -q:v 3                    JPEG quality (1=best, 31=worst; 3 is high quality)
+    //  -f image2                 force image muxer
+    //  pipe:1                    output to stdout
     const args = [
-      '-loglevel', 'error',
+      '-loglevel', 'warning',
       '-rtsp_transport', 'tcp',
-      '-stimeout', '4000000',
+      '-timeout', '4000000',
       '-i', url,
       '-vframes', '1',
       '-q:v', '3',
@@ -300,11 +303,8 @@ function captureRtspFrame(ip, stream = 'sub') {
 
     proc.stdout.on('data', d => chunks.push(d));
     proc.stderr.on('data', d => {
-      // Only log errors, not normal ffmpeg chatter
-      const msg = d.toString();
-      if (msg.includes('Error') || msg.includes('error') || msg.includes('failed')) {
-        process.stderr.write(`[ffmpeg/${stream}] ${msg}`);
-      }
+      // Print all stderr at warning loglevel - helps diagnose stream issues
+      process.stderr.write(`[ffmpeg/${stream}] ${d.toString()}`);
     });
 
     // Hard timeout — if camera hangs, don't block the request forever
