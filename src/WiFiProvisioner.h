@@ -28,6 +28,7 @@ public:
         status("Starting WiFi...");
 
         WiFiManager wm;
+        wm.setDebugOutput(true);
         wm.setConfigPortalTimeout(180);  // 3 min portal timeout
         wm.setSaveConnectTimeout(30);
 

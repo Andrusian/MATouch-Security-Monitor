@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": "../../MATouch_Weather"
+		},
+		{
+			"name": "MATouch-Security-Monitor",
+			"path": ".."
+		},
+		{
+			"name": "MATouch-Canadian-Weather",
+			"path": "../../MATouch-Canadian-Weather"
+		}
+	],
+	"settings": {}
+}

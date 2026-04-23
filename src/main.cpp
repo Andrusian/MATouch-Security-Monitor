@@ -3,7 +3,6 @@
 #include "WiFiProvisioner.h"
 #include "OTAManager.h"
 #include "TouchDimmer.h"
-#include "JpegFetcher.h"
 #include "SecurityMonitor.h"
 
 // ── Globals ───────────────────────────────────────────────────────────────────
@@ -29,7 +28,7 @@ static int      touchDownY  = 0;
 
 void setup() {
     Serial.begin(115200);
-    delay(300);
+    delay(1500);
     Serial.println("[Main] MaTouch Security Monitor starting");
 
     // Display
