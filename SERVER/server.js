@@ -4,13 +4,16 @@
 // Runs on Ubuntu server 10.0.0.22, port 3000
 //
 // GET /event?cam=Driveway2   - latest motion event JPEG, scaled to 480x320
-// GET /burst?cam=Driveway2   - single live frame via RTSP, scaled to 480x320
+// GET /burst?cam=Driveway2   - single live frame via ONVIF snapshot, scaled to 480x320
 // GET /health                - JSON status + disk info
 
 const express  = require('express');
 const sharp    = require('sharp');
 const fs       = require('fs');
 const path     = require('path');
+const http     = require('http');
+const https = require('https'); 
+const crypto   = require('crypto');
 const { execFile, spawn } = require('child_process');
 
 const app = express();
@@ -29,29 +32,32 @@ const COMPLETE_STABLE_BYTES = 100; // minimum file size to even consider (avoids
 // prefix: the exact string before the timestamp in the FTP filename
 const CAMERAS = {
   'frontporch':   { prefix: 'frontporch_00_',   ip: '10.0.0.122' },
-  'backyard':     { prefix: 'backyard_00_',     ip: '10.0.0.249' },
-  'backyard2':    { prefix: 'backyard2_01_',    ip: '10.0.0.132' },
-  'Driveway2':    { prefix: 'Driveway2_00_',   ip: '10.0.0.181' },
-  'CourtyardV2':  { prefix: 'CourtyardV2_00_', ip: '10.0.0.138' },
+  'backyard':     { prefix: 'backyard_00_',      ip: '10.0.0.252' },
+  'backyard2':    { prefix: 'backyard2_01_',     ip: '10.0.0.132' },
+  'Driveway2':    { prefix: 'Driveway2_00_',     ip: '10.0.0.184' },
+  'CourtyardV2':  { prefix: 'CourtyardV2_00_',  ip: '10.0.0.141' },
+  'Cats':         { prefix: 'catcamera_01_',     ip: '10.0.0.108' },
 };
 
 const RTSP_USER = 'viewer';
 const RTSP_PASS = 'tarzan';
 
+// ONVIF snapshot path — works on all Reolink cameras, no ffmpeg required.
+// Digest auth required; camera always returns full-res JPEG (~290KB).
+// Sharp resize on the server brings it to 480x320 before sending to MaTouch.
+const ONVIF_SNAP_PATH = '/cgi-bin/api.cgi?cmd=onvifSnapPic&channel=0';
+
 // ── Disk utilities ───────────────────────────────────────────────────────────
 
 // Returns { used_pc, free_gb, alarm } or null on error
 function getDiskInfo(cb) {
-  // df -k gives 1K blocks; we parse the line for our mount
   execFile('df', ['-k', RECORDINGS], (err, stdout) => {
     if (err) return cb(null);
-    // Sample line:
-    // /dev/sda  3844551496 2286372332 1362811852  63% /h
     const lines = stdout.trim().split('\n');
     for (const line of lines.slice(1)) {
       const parts = line.trim().split(/\s+/);
       if (parts.length >= 5) {
-        const pct = parseInt(parts[4], 10);   // "63%"
+        const pct = parseInt(parts[4], 10);
         const freeK = parseInt(parts[3], 10);
         return cb({
           used_pc: pct,
@@ -74,9 +80,6 @@ function todayDir() {
   return path.join(RECORDINGS, String(yyyy), mm, dd);
 }
 
-// Walk backwards through up to MAX_DAYS days to find the most recent day
-// that has recordings for this camera.  Returns full path to the newest
-// matching file, or null.
 const MAX_DAYS = 7;
 
 async function findLatestEventFile(prefix) {
@@ -92,18 +95,16 @@ async function findLatestEventFile(prefix) {
     try {
       entries = await fs.promises.readdir(dir);
     } catch {
-      continue; // directory doesn't exist yet today - try yesterday
+      continue;
     }
 
-    // Filter to files matching this camera prefix
     const matches = entries
       .filter(f => f.startsWith(prefix) && f.endsWith('.jpg'))
-      .sort()   // lexicographic sort on yyyymmddhhmmss suffix = chronological
+      .sort()
       .reverse();
 
     if (matches.length === 0) continue;
 
-    // Walk newest-first; return the first one that is "complete"
     for (const fname of matches) {
       const fullPath = path.join(dir, fname);
       if (await isFileComplete(fullPath)) {
@@ -111,11 +112,9 @@ async function findLatestEventFile(prefix) {
       }
     }
   }
-  return null; // no recordings found within MAX_DAYS
+  return null;
 }
 
-// Race-condition guard: stat the file twice, COMPLETE_MS apart.
-// Only accept it if size is stable and above the minimum threshold.
 async function isFileComplete(filePath) {
   try {
     const s1 = await fs.promises.stat(filePath);
@@ -134,12 +133,10 @@ function sleep(ms) {
 
 // ── Sharp resize helper ──────────────────────────────────────────────────────
 
-// Resize input buffer (or path) to TARGET_W × TARGET_H, letterboxed with
-// black bars so we never distort the image.  Returns JPEG buffer.
 async function toMaTouchJpeg(input) {
   return sharp(input)
     .resize(TARGET_W, TARGET_H, {
-      fit: 'contain',     // letterbox
+      fit: 'contain',
       background: { r: 0, g: 0, b: 0 },
     })
     .jpeg({ quality: 82 })
@@ -148,7 +145,6 @@ async function toMaTouchJpeg(input) {
 
 // ── Black frame ──────────────────────────────────────────────────────────────
 
-// Sent when no recording exists for a camera.  Generated once and cached.
 let _blackFrame = null;
 async function getBlackFrame() {
   if (!_blackFrame) {
@@ -172,44 +168,170 @@ function attachDiskHeaders(res, disk) {
 // ── Validate camera name ─────────────────────────────────────────────────────
 
 function resolveCam(name) {
-  // Case-insensitive lookup
   const key = Object.keys(CAMERAS).find(k => k.toLowerCase() === (name || '').toLowerCase());
   return key ? CAMERAS[key] : null;
 }
 
-// ── Routes ───────────────────────────────────────────────────────────────────
+// ── ONVIF HTTP digest snapshot ───────────────────────────────────────────────
 
-// /event?cam=Driveway2
-// Returns: JPEG image (480×320) + disk headers
+function md5(s) {
+  return crypto.createHash('md5').update(s).digest('hex');
+}
+
+function parseDigestHeader(header) {
+  const params = {};
+  header.replace(/(\w+)="([^"]+)"/g, (_, k, v) => { params[k] = v; });
+  return params;
+}
+
+function buildDigestAuth(method, path, user, pass, params) {
+  const ha1      = md5(`${user}:${params.realm}:${pass}`);
+  const ha2      = md5(`${method}:${path}`);
+  const nc       = '00000001';
+  const cnonce   = crypto.randomBytes(8).toString('hex');
+  const response = params.qop
+    ? md5(`${ha1}:${params.nonce}:${nc}:${cnonce}:${params.qop}:${ha2}`)
+    : md5(`${ha1}:${params.nonce}:${ha2}`);
+
+  let header = `Digest username="${user}", realm="${params.realm}", ` +
+    `nonce="${params.nonce}", uri="${path}", response="${response}"`;
+  if (params.qop)    header += `, qop=${params.qop}, nc=${nc}, cnonce="${cnonce}"`;
+  if (params.opaque) header += `, opaque="${params.opaque}"`;
+  return header;
+}
+
+
+function fetchOnvifSnapshot(ip, snapPath, user, pass) {
+  return new Promise((resolve, reject) => {
+
+    // Pick the right module and port based on protocol
+    function doRequest(protocol, host, port, path, extraHeaders) {
+      const mod = protocol === 'https' ? https : http;
+      const options = {
+        host, port, path, method: 'GET',
+        rejectUnauthorized: false,  // cameras use self-signed certs
+        headers: extraHeaders || {},
+      };
+      return new Promise((res, rej) => {
+        const req = mod.request(options, response => res(response));
+        req.on('error', rej);
+        req.end();
+      });
+    }
+
+    async function run() {
+      // Step 1: initial request — may get 302, 401, or 200
+      let proto = 'http';
+      let port  = 80;
+      let res1  = await doRequest(proto, ip, port, snapPath);
+      console.log(`[burst] step1 status: ${res1.statusCode}`);
+
+      // Follow a single 302 redirect (http → https)
+      if (res1.statusCode === 302 || res1.statusCode === 301) {
+        const location = res1.headers['location'];
+        console.log(`[burst] redirect to: ${location}`);
+        res1.resume(); // drain
+        if (location && location.startsWith('https')) {
+          proto = 'https';
+          port  = 443;
+        }
+        res1 = await doRequest(proto, ip, port, snapPath);
+        console.log(`[burst] step2 status after redirect: ${res1.statusCode}`);
+      }
+
+      // Now expect 401 with digest challenge
+      if (res1.statusCode !== 401) {
+        const chunks = [];
+        res1.on('data', c => chunks.push(c));
+        await new Promise(r => res1.on('end', r));
+        return reject(new Error(`Expected 401, got ${res1.statusCode}`));
+      }
+      res1.resume();
+
+      const wwwAuth = res1.headers['www-authenticate'];
+      if (!wwwAuth) return reject(new Error('No WWW-Authenticate header'));
+
+      const params     = parseDigestHeader(wwwAuth);
+      const authHeader = buildDigestAuth('GET', snapPath, user, pass, params);
+
+      // Final request with digest auth
+      const res2 = await doRequest(proto, ip, port, snapPath, { Authorization: authHeader });
+      console.log(`[burst] authenticated status: ${res2.statusCode}`);
+
+      if (res2.statusCode !== 200)
+        return reject(new Error(`Snapshot returned HTTP ${res2.statusCode}`));
+
+      const chunks = [];
+      res2.on('data', c => chunks.push(c));
+      await new Promise(r => res2.on('end', r));
+      const buf = Buffer.concat(chunks);
+      console.log(`[burst] snapshot length: ${buf.length}`);
+      if (buf.length < 500)
+        return reject(new Error(`Snapshot too small (${buf.length} bytes)`));
+      resolve(buf);
+    }
+
+    run().catch(reject);
+  });
+}
+
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+// ── /event?cam=Driveway2[&last=TIMESTAMP] ────────────────────────────────────
+//
+// Returns the latest motion-event JPEG for the given camera, scaled to 480x320.
+//
+// If the caller passes ?last=TIMESTAMP (the X-Snapshot-Time value from their
+// previous response), and the latest file on disk has the same mtime, the
+// server replies 204 No Content so the client skips the redraw entirely.
+//
+// Replace the existing app.get('/event', ...) block in server.js with this.
+
 app.get('/event', async (req, res) => {
   const cam = resolveCam(req.query.cam);
   if (!cam) {
-    return res.status(400).json({ error: 'Unknown camera. Valid: ' + Object.keys(CAMERAS).join(', ') });
+    return res.status(400).json({
+      error: 'Unknown camera. Valid: ' + Object.keys(CAMERAS).join(', ')
+    });
   }
+
+  // The client passes its last-seen X-Snapshot-Time value here so we can
+  // skip sending the JPEG when nothing has changed.
+  const lastSeen = req.query.last || '';
 
   getDiskInfo(async (disk) => {
     attachDiskHeaders(res, disk);
-    res.set('Content-Type', 'image/jpeg');
     res.set('Cache-Control', 'no-store');
-
-    // Disk alarm: still serve image but flag it
-    if (disk && disk.alarm) {
-      res.set('X-Disk-Alarm', '1');
-    }
 
     try {
       const filePath = await findLatestEventFile(cam.prefix);
+
       if (!filePath) {
         console.log(`[event] No recordings found for ${req.query.cam} - sending black frame`);
+        res.set('Content-Type', 'image/jpeg');
         const buf = await getBlackFrame();
         return res.send(buf);
       }
 
+      const fileStat    = await fs.promises.stat(filePath);
+      const snapshotTime = fileStat.mtimeMs.toString();
+
+      // ── Short-circuit: client already has this image ──────────────────
+      if (lastSeen && snapshotTime === lastSeen) {
+        console.log(`[event] No change for ${req.query.cam} (${snapshotTime}) → 204`);
+        return res.status(204).end();
+      }
+
+      // ── New image: scale and send ─────────────────────────────────────
       console.log(`[event] Serving: ${filePath}`);
       const buf = await toMaTouchJpeg(filePath);
+      res.set('Content-Type', 'image/jpeg');
+      res.set('X-Snapshot-Time', snapshotTime);
       res.send(buf);
+
     } catch (err) {
       console.error(`[event] Error:`, err.message);
+      res.set('Content-Type', 'image/jpeg');
       const buf = await getBlackFrame();
       res.send(buf);
     }
@@ -217,8 +339,8 @@ app.get('/event', async (req, res) => {
 });
 
 // /burst?cam=Driveway2
-// Pulls a single frame via RTSP using ffmpeg, returns JPEG (480×320)
-// MaTouch calls this repeatedly (~1s interval) in burst mode.
+// Fetches a live snapshot via ONVIF HTTP digest (no ffmpeg).
+// ~250ms round trip on LAN. MaTouch calls this repeatedly in burst mode.
 app.get('/burst', (req, res) => {
   const camName = req.query.cam;
   const cam = resolveCam(camName);
@@ -231,23 +353,15 @@ app.get('/burst', (req, res) => {
     res.set('Content-Type', 'image/jpeg');
     res.set('Cache-Control', 'no-store');
 
-    // Try "fluent" substream first (ch1), fall back to main (ch0)
-    // Reolink RTSP URLs:
-    //   Main:   rtsp://user:pass@ip/h264Preview_01_main
-    //   Fluent: rtsp://user:pass@ip/h264Preview_01_sub
-    // We try sub first; if ffmpeg fails we retry with main
-    captureRtspFrame(cam.ip, 'sub')
+    fetchOnvifSnapshot(cam.ip, ONVIF_SNAP_PATH, RTSP_USER, RTSP_PASS)
       .then(rawBuf => toMaTouchJpeg(rawBuf))
-      .catch(() => {
-        console.log(`[burst] sub stream failed for ${camName}, trying main`);
-        return captureRtspFrame(cam.ip, 'main').then(rawBuf => toMaTouchJpeg(rawBuf));
-      })
       .then(jpegBuf => {
         console.log(`[burst] Frame served for ${camName} (${jpegBuf.length} bytes)`);
+        res.set('X-Snapshot-Time', Date.now().toString());
         res.send(jpegBuf);
       })
       .catch(async (err) => {
-        console.error(`[burst] Both streams failed for ${camName}:`, err.message);
+        console.error(`[burst] Snapshot failed for ${camName}:`, err.message);
         const buf = await getBlackFrame();
         res.send(buf);
       });
@@ -255,7 +369,6 @@ app.get('/burst', (req, res) => {
 });
 
 // /health
-// Returns JSON with disk info and camera list. Useful for monitoring.
 app.get('/health', (req, res) => {
   getDiskInfo((disk) => {
     res.json({
@@ -267,65 +380,6 @@ app.get('/health', (req, res) => {
     });
   });
 });
-
-// ── RTSP frame capture ───────────────────────────────────────────────────────
-
-// Returns a promise resolving to a raw JPEG buffer from the camera.
-// stream: 'sub' (fluent/low-res) or 'main' (full resolution)
-function captureRtspFrame(ip, stream = 'sub') {
-  return new Promise((resolve, reject) => {
-    const url = `rtsp://${RTSP_USER}:${RTSP_PASS}@${ip}/h264Preview_01_${stream}`;
-
-    // ffmpeg args:
-    //  -loglevel warning         show warnings/errors but not verbose info
-    //  -rtsp_transport tcp       use TCP (reliable on LAN, no UDP fragmentation)
-    //  -timeout 4000000          AVOption: socket I/O timeout in microseconds (4s)
-    //                            Must come BEFORE -i as an input AVOption.
-    //                            (-stimeout was the old name; current ffmpeg uses -timeout)
-    //  -i <url>                  input
-    //  -vframes 1                capture exactly one frame
-    //  -q:v 3                    JPEG quality (1=best, 31=worst; 3 is high quality)
-    //  -f image2                 force image muxer
-    //  pipe:1                    output to stdout
-    const args = [
-      '-loglevel', 'warning',
-      '-rtsp_transport', 'tcp',
-      '-timeout', '4000000',
-      '-i', url,
-      '-vframes', '1',
-      '-q:v', '3',
-      '-f', 'image2',
-      'pipe:1',
-    ];
-
-    const chunks = [];
-    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-
-    proc.stdout.on('data', d => chunks.push(d));
-    proc.stderr.on('data', d => {
-      // Print all stderr at warning loglevel - helps diagnose stream issues
-      process.stderr.write(`[ffmpeg/${stream}] ${d.toString()}`);
-    });
-
-    // Hard timeout — if camera hangs, don't block the request forever
-    const timeout = setTimeout(() => {
-      proc.kill('SIGKILL');
-      reject(new Error(`ffmpeg timeout on ${ip}/${stream}`));
-    }, 8000);
-
-    proc.on('close', (code) => {
-      clearTimeout(timeout);
-      if (code !== 0 || chunks.length === 0) {
-        return reject(new Error(`ffmpeg exited ${code} with no data`));
-      }
-      const buf = Buffer.concat(chunks);
-      if (buf.length < 500) {
-        return reject(new Error(`Output too small (${buf.length} bytes), likely not a valid JPEG`));
-      }
-      resolve(buf);
-    });
-  });
-}
 
 // ── Start ────────────────────────────────────────────────────────────────────
 
