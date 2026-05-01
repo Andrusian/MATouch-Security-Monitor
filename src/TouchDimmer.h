@@ -14,7 +14,7 @@ public:
     static constexpr uint32_t DOUBLE_TAP_MS    = 500;
     static constexpr uint16_t CORNER_PX        = 100;
     static constexpr uint16_t CORNER_PY        = 270;
-    static constexpr uint32_t AUTO_DIM_MS      = 4UL * 60UL * 60UL * 1000UL;
+    static constexpr uint32_t AUTO_DIM_MS      = 6UL * 60UL * 60UL * 1000UL;
 
     using BrightnessCallback = std::function<void(uint8_t)>;
 
@@ -25,6 +25,10 @@ public:
     // Call on every touch-down event (display-space coordinates).
     // Returns true if the event was consumed by the dimmer and should
     // not be passed to application touch handlers.
+    bool onLongPress(uint16_t x, uint16_t y) {
+        return onTouch(x,y);
+    }
+
     bool onTouch(uint16_t x, uint16_t y) {
         uint32_t now = millis();
         _lastActivityMs = now;      // any touch resets inactivity timer
@@ -55,7 +59,6 @@ public:
     bool isDimmed()     const { return _dimmed; }
     uint8_t brightness() const { return _dimmed ? BRIGHTNESS_DIM : BRIGHTNESS_FULL; }
 
-private:
     void _dim()  { _dimmed = true;  _setBrightness(BRIGHTNESS_DIM);  }
     void _wake() { _dimmed = false; _setBrightness(BRIGHTNESS_FULL); }
 

@@ -34,8 +34,14 @@ public:
         HTTPClient http;
         http.begin(url);
         http.setTimeout(10000);
-        int code = http.GET();
 
+        // Must declare desired headers BEFORE GET() or http.header() returns "".
+        static const char* TRACKED[] = {
+            "X-Snapshot-Time", "X-Disk-Alarm", "X-Disk-Used-Pct"
+        };
+        http.collectHeaders(TRACKED, 3);
+
+        int code = http.GET();
         if (code != HTTP_CODE_OK) {
             Serial.printf("[JpegFetcher] HTTP GET failed: %d\n", code);
             http.end();

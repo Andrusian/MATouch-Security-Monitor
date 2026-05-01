@@ -3,41 +3,43 @@
 #include <Preferences.h>
 #include "LovyanGFX_config.h"
 #include "JpegFetcher.h"
-#define IMAGE_ROTATION 270
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
-#define SERVER_HOST     "10.0.0.22"
-#define SERVER_PORT     3000
-#define EVENT_INTERVAL  10000   // ms between /event polls in normal mode
-#define BURST_INTERVAL  1000    // ms between /burst polls
-#define BURST_TIMEOUT   60000   // ms before burst mode auto-exits
-#define PREFS_NS        "secmon"
-#define PREFS_CAM_KEY   "camIdx"
+#define SERVER_HOST             "10.0.0.22"
+#define SERVER_PORT             3000
 
-// Display dimensions
+#define BURST_INTERVAL_1        60000UL    // ms between FRAMES in UPDATE1
+#define BURST_INTERVAL_2_MIN    100UL      // ms floor between polls in UPDATE2 (HTTP is the real throttle)
+#define UPDATE2_TIMEOUT         60000UL    // ms before UPDATE2 reverts to UPDATE1
+#define EVENT_CHECK_INTERVAL    30000UL    // ms between /event polls (all modes)
+#define EVENT_HOLD_DURATION     1800000UL  // 30 min event image hold
+
+#define PREFS_NS                "secmon"
+#define PREFS_CAM_KEY           "camIdx"
+
+// Display dimensions (landscape)
 #define DISP_W  480
 #define DISP_H  320
 
-// Touch zones (landscape, USB on top)
-#define TOUCH_EDGE_W    60      // px from left edge → camera menu tap zone
-#define TOUCH_CENTER_X1 120     // centre-tap zone x range
-#define TOUCH_CENTER_X2 360
-#define TOUCH_CENTER_Y1  80
-#define TOUCH_CENTER_Y2 240
+// Event image overlay geometry
+#define EVENT_BORDER_PX         10
+#define EVENT_TS_X              (EVENT_BORDER_PX + 4)
+#define EVENT_TS_Y              (EVENT_BORDER_PX + 4)
 
-// Overlay colours
-#define COL_ORANGE  0xFD20      // TFT 16-bit orange
+// Overlay colours (RGB565)
+#define COL_ORANGE  0xFD20
 #define COL_RED     0xF800
 #define COL_WHITE   0xFFFF
 #define COL_BLACK   0x0000
 #define COL_YELLOW  0xFFE0
+#define COL_GREEN  0x07e0
 
 // ── Camera table ──────────────────────────────────────────────────────────────
 
 struct Camera {
     const char* name;
-    const char* param;   // URL query value (matches server cam key)
+    const char* param;   // URL ?cam= value — must match server cam key
 };
 
 static const Camera CAMERAS[] = {
@@ -46,14 +48,19 @@ static const Camera CAMERAS[] = {
     { "backyard2",   "backyard2"   },
     { "Driveway2",   "Driveway2"   },   // index 3 = default
     { "CourtyardV2", "CourtyardV2" },
+    { "cats",        "cats"        },   // adjust param if server key differs
 };
-static const int NUM_CAMERAS = 5;
+static const int NUM_CAMERAS = 6;
 static const int DEFAULT_CAM = 3;   // Driveway2
-bool _burstExitRequested = false;
 
-// ── Mode enum ─────────────────────────────────────────────────────────────────
+// ── Mode ──────────────────────────────────────────────────────────────────────
 
-enum class MonitorMode { NORMAL, BURST, MENU };
+enum class MonitorMode {
+    UPDATE1,   // Default (permanent): live burst every 60 s
+    UPDATE2,   // Fast burst, no throttle; auto-reverts to UPDATE1 after 60 s
+    EVENT,      // Event image held on-screen; auto-reverts to UPDATE1 after 30 min
+    MENU       // menu is displayed
+};
 
 // ── SecurityMonitor ───────────────────────────────────────────────────────────
 
@@ -62,6 +69,8 @@ public:
     SecurityMonitor(LGFX* display, JpegFetcher* fetcher)
         : _display(display), _fetcher(fetcher) {}
 
+    // ── Public API ────────────────────────────────────────────────────────────
+
     // Call once from setup() after WiFi is up.
     void begin() {
         _prefs.begin(PREFS_NS, false);
@@ -69,155 +78,245 @@ public:
         if (_camIdx < 0 || _camIdx >= NUM_CAMERAS) _camIdx = DEFAULT_CAM;
         Serial.printf("[SecMon] Starting. Camera: %s\n", CAMERAS[_camIdx].name);
 
-        // Force immediate first fetch
-        _lastEventPoll = millis() - EVENT_INTERVAL;
+        // Force immediate polls on first loop iteration
+        _lastBurstPoll  = millis() - BURST_INTERVAL_1;
+        _lastEventCheck = millis() - EVENT_CHECK_INTERVAL;
     }
 
-    // Call from loop(). Drives polling and mode timeouts.
+    // Call every loop() iteration.
     void update() {
         uint32_t now = millis();
 
+        // Event check runs in all modes
+        if (now - _lastEventCheck >= EVENT_CHECK_INTERVAL) {
+            _lastEventCheck = now;
+            doEventCheck();
+        }
+
         switch (_mode) {
 
-        case MonitorMode::NORMAL:
-            if (now - _lastEventPoll >= EVENT_INTERVAL) {
-                _lastEventPoll = now;
-                pollEvent();
-            }
-            break;
-
-        case MonitorMode::BURST:
-            if (now - _burstStart >= BURST_TIMEOUT) {
-                exitBurst();
-                break;
-            }
-            // Check for exit touch is handled in onTouch() but since
-            // we're blocking on HTTP, use a flag set by onTouch() instead
-            if (_burstExitRequested) {
-                _burstExitRequested = false;
-                exitBurst();
-                break;
-            }
-            if (now - _lastBurstPoll >= BURST_INTERVAL) {
+        case MonitorMode::UPDATE1:
+            if (now - _lastBurstPoll >= BURST_INTERVAL_1) {
                 _lastBurstPoll = now;
-                pollBurst();
+                doBurstPoll();
             }
             break;
 
+        case MonitorMode::UPDATE2:
+            if (now - _update2Start >= UPDATE2_TIMEOUT) {
+                Serial.println("[SecMon] UPDATE2 timeout → UPDATE1");
+                _mode = MonitorMode::UPDATE1;
+                _lastBurstPoll = millis() - BURST_INTERVAL_1;   // burst immediately
+                break;
+            }
+            // HTTP round-trip (~200-500 ms) is the natural throttle.
+            // BURST_INTERVAL_2_MIN just guards against rapid-fire on error.
+            if (now - _lastBurstPoll >= BURST_INTERVAL_2_MIN) {
+                _lastBurstPoll = now;
+                doBurstPoll();
+            }
+            break;
 
-        case MonitorMode::MENU:
-            // Menu is purely touch-driven; nothing to poll.
+        case MonitorMode::EVENT:
+            // Use millis() not the stale `now` captured before doEventCheck() ran.
+            // doEventCheck() sets _eventDisplayStart mid-update via an HTTP fetch,
+            // so `now - _eventDisplayStart` would underflow and fire instantly.
+            if (millis() - _eventDisplayStart >= EVENT_HOLD_DURATION) {
+                Serial.println("[SecMon] Event hold expired → UPDATE1");
+                exitEvent();
+            }
             break;
         }
     }
 
-    // Call from your touch handler in loop().
-    // x, y are raw display coordinates; tapped = true on finger-down.
-    void onTouch(int x, int y) {
-        if (_mode == MonitorMode::MENU) {
-            // Menu handles its own touch — see handleMenuTouch()
-            handleMenuTouch(x, y);
-            return;
-        }
-        if (_mode == MonitorMode::BURST) {
-           _burstExitRequested = true;
-            return;
-        }
+    // Short tap — reserved for future use (e.g. camera cycle).
+    void onTap(int /*x*/, int /*y*/) { }
 
-        // Left-edge tap → camera selection menu
-        if (y < TOUCH_EDGE_W) {
-            enterMenu();
-            return;
-        }
+    // Long-press anywhere except the dim corner (caller has already filtered that out).
+    void clearEvent(int /*x*/, int /*y*/) {
+        switch (_mode) {
+        case MonitorMode::UPDATE1:
+            Serial.println("[SecMon] Long-press → UPDATE2");
+            enterUpdate2();
 
-        // Centre tap → toggle burst mode
-        if (x >= TOUCH_CENTER_X1 && x <= TOUCH_CENTER_X2 &&
-            y >= TOUCH_CENTER_Y1 && y <= TOUCH_CENTER_Y2) {
-            if (_mode == MonitorMode::BURST) {
-                exitBurst();
-            } else {
-                enterBurst();
-            }
-            return;
+            break;
+        case MonitorMode::UPDATE2:
+            Serial.println("[SecMon] Long-press → UPDATE1");
+            _mode = MonitorMode::UPDATE1;
+
+            _lastBurstPoll = millis() - BURST_INTERVAL_1;
+            break;
+        case MonitorMode::EVENT:
+            Serial.println("[SecMon] Long-press → exit event");
+            exitEvent();
+            break;
         }
     }
 
-    MonitorMode mode() const { return _mode; }
-    int camIdx()       const { return _camIdx; }
-
-private:
+    MonitorMode mode()   const { return _mode;  }
+    int         camIdx() const { return _camIdx; }
 
     // ── Polling ───────────────────────────────────────────────────────────────
 
-    void pollEvent() {
-        char url[128];
-        snprintf(url, sizeof(url), "http://%s:%d/event?cam=%s",
-                 SERVER_HOST, SERVER_PORT, CAMERAS[_camIdx].param);
-
-        FetchResult result;
-        bool ok = _fetcher->fetchAndDrawEx(url, result);
-        if (!ok) {
- //           Serial.println("[SecMon] /event fetch failed");
-            return;
-        }
-
-        // Update disk alarm state
-        _diskAlarm   = result.diskAlarm;
-        _diskUsedPct = result.diskUsedPct;
-
-
-        // Skip overlay redraw if image didn't change
-        bool newImage = (result.snapshotTime != _lastSnapshotTime);
-        if (newImage) {
-            _lastSnapshotTime = result.snapshotTime;
-            _isStale = false;   // fresh image clears stale flag
-            Serial.printf("[SecMon] New image: %s\n", _lastSnapshotTime.c_str());
-        } else {
-//            Serial.println("[SecMon] Image unchanged, skipping redraw");
-            return;   // don't redraw overlays either — screen is already correct
-        }
-
-        drawOverlays();
-    }
-
-    void pollBurst() {
-        char url[128];
+    // Fetch a live burst frame, draw it, apply overlays.
+    void doBurstPoll() {
+        char url[192];
         snprintf(url, sizeof(url), "http://%s:%d/burst?cam=%s",
                  SERVER_HOST, SERVER_PORT, CAMERAS[_camIdx].param);
 
         FetchResult result;
-        bool ok = _fetcher->fetchAndDrawEx(url, result);
-        if (!ok) {
+        if (!_fetcher->fetchAndDrawEx(url, result)) {
             Serial.println("[SecMon] /burst fetch failed");
+            return;
+        }
+
+        drawModeLabel();
+
+        _diskAlarm   = result.diskAlarm;
+        _diskUsedPct = result.diskUsedPct;
+
+        // Disk alarm text is overlaid on top of the freshly-drawn burst frame.
+        if (_diskAlarm) drawDiskAlarm();
+    }
+
+static String msToHHMMSS(const String& msStr) {
+    uint32_t secs = (uint32_t)(msStr.toFloat() / 1000.0);
+    uint32_t h = (secs % 86400) / 3600;
+    uint32_t m = (secs % 3600)  / 60;
+    uint32_t s =  secs % 60;
+    char buf[9];
+    snprintf(buf, sizeof(buf), "%02u:%02u:%02u", h, m, s);
+    return String(buf);
+}
+
+    // Event check — runs every 30 s in all modes.
+    //
+    // We pass _lastSnapshotTime as the ?last= param so the server can return
+    // 204 No Content when nothing has changed (avoids sending the full JPEG).
+    //
+    // Server contract expected:
+    //   GET /event?cam=X&last=TIMESTAMP
+    //     204 No Content : no new event  → fetchAndDrawEx returns false → we do nothing
+    //     200 + JPEG     : new event     → fetchAndDrawEx draws it, returns true
+    //
+    // If the server is not yet returning 204 (still always 200), it will redraw
+    // the same JPEG every 30 s. We detect this via snapshotTime equality and
+    // re-apply overlays so the yellow border is not lost.
+    void doEventCheck() {
+        char url[256];
+        snprintf(url, sizeof(url), "http://%s:%d/event?cam=%s&last=%s",
+                 SERVER_HOST, SERVER_PORT,
+                 CAMERAS[_camIdx].param,
+                 _lastSnapshotTime.c_str());
+
+        FetchResult result;
+        bool ok = _fetcher->fetchAndDrawEx(url, result);
+
+        if (!ok) {
+            // Expected path for 204 — no new event, screen unchanged.
             return;
         }
 
         _diskAlarm   = result.diskAlarm;
         _diskUsedPct = result.diskUsedPct;
-        // Every burst frame is a new image; snapshotTime not used for dedup here.
-        drawOverlays();
+
+        bool isNew = (!result.snapshotTime.isEmpty() &&
+                       result.snapshotTime != _lastSnapshotTime);
+
+        if (isNew) {
+            // New event: image was just drawn by fetchAndDrawEx.
+            Serial.printf("[SecMon] New event: %s\n", result.snapshotTime.c_str());
+            _lastSnapshotTime = result.snapshotTime;
+            enterEvent(msToHHMMSS(result.snapshotTime));
+        } else if (_mode == MonitorMode::EVENT) {
+            // Same event image was redrawn (server pre-204 fallback).
+            // Re-apply overlays so the border and timestamp are not lost.
+            drawEventOverlays(msToHHMMSS(result.snapshotTime));
+        }
     }
 
     // ── Mode transitions ──────────────────────────────────────────────────────
 
-    void enterBurst() {
-        Serial.println("[SecMon] Entering burst mode");
-        drawModeLabel();
-        _mode          = MonitorMode::BURST;
-        _burstStart    = millis();
-        _lastBurstPoll = millis() - BURST_INTERVAL;  // immediate first poll
+    void enterUpdate2() {
+        _mode          = MonitorMode::UPDATE2;
+        _update2Start  = millis();
+        _lastBurstPoll = millis() - BURST_INTERVAL_2_MIN;  // immediate first poll
     }
 
-    void exitBurst() {
-        Serial.println("[SecMon] Exiting burst mode");
-        _mode    = MonitorMode::NORMAL;
-        _isStale = true;
-
-        // Redraw last event image to clear burst frame, then overlay "Stale"
-        _lastEventPoll = millis() - EVENT_INTERVAL;  // force event poll immediately
+    // New event image has just been drawn; apply overlays and enter EVENT mode.
+    void enterEvent(const String& snapshotTime) {
+        Serial.printf("[SecMon] Entering EVENT mode. Snapshot: %s\n", snapshotTime.c_str());
+        _mode              = MonitorMode::EVENT;
+        _eventDisplayStart = millis();
+        drawEventOverlays(snapshotTime);
     }
 
-    void enterMenu() {
+    // Return to UPDATE1; the live frame will overwrite the event image immediately.
+    void exitEvent() {
+        _display->clear();
+        _mode          = MonitorMode::UPDATE1;
+        _lastBurstPoll = millis() - BURST_INTERVAL_1;   // force immediate burst
+    }
+
+    // ── Drawing ───────────────────────────────────────────────────────────────
+
+    void drawEventOverlays(const String& snapshotTime) {
+        drawYellowBorder();
+        drawEventTimestamp(snapshotTime);
+        if (_diskAlarm) drawDiskAlarm();
+    }
+
+    // 10-pixel yellow border inset around the full display.
+    void drawYellowBorder() {
+        for (int i = 0; i < EVENT_BORDER_PX; i++) {
+            _display->drawRect(i, i, DISP_W - 2 * i, DISP_H - 2 * i, COL_YELLOW);
+        }
+    }
+
+    // HH:MM:SS at upper-left (inside border), black text, no background fill.
+    // Handles two timestamp formats:
+    //   "YYYY-MM-DD HH:MM:SS"  (ISO, space-separated)
+    //   "YYYYMMDD_HHMMSS"      (filename style, underscore-separated)
+    void drawEventTimestamp(const String& ts) {
+        String timeStr = ts;
+
+        Serial.printf("%s %s","Timestamp:",ts.c_str());
+
+        int spaceIdx = ts.lastIndexOf(' ');
+        if (spaceIdx >= 0 && spaceIdx + 1 < (int)ts.length()) {
+            // ISO format: take everything after the space
+            timeStr = ts.substring(spaceIdx + 1);
+        } else {
+            int underIdx = ts.lastIndexOf('_');
+            if (underIdx >= 0 && (int)ts.length() >= underIdx + 7) {
+                // Filename format: extract and reformat HHMMSS
+                String hms = ts.substring(underIdx + 1, underIdx + 7);
+                timeStr = hms.substring(0, 2) + ":" +
+                          hms.substring(2, 4) + ":" +
+                          hms.substring(4, 6);
+            }
+        }
+
+        _display->setFont(&fonts::Font0);   // reset from any proportional font
+        _display->setTextSize(2);
+        _display->setTextColor(COL_YELLOW);  // black text, no background arg → transparent
+        _display->setCursor(EVENT_TS_X, EVENT_TS_Y);
+        _display->printf("%s %s","Event: ",timeStr.c_str());
+    }
+
+    // "Server low disk space!" centred at top of display, size-2 red text, no background.
+    void drawDiskAlarm() {
+        const char* msg = "Server low disk space!";
+        _display->setFont(&fonts::Font0);
+        _display->setTextSize(2);
+        _display->setTextColor(COL_RED);    // no background arg → transparent
+        int tw = strlen(msg) * 12;          // Font0 is 6px × size-2 = 12px per char
+        int tx = max(0, (DISP_W - tw) / 2);
+        _display->setCursor(tx, 4);
+        _display->printf(msg);
+    }
+
+ void enterMenu() {
         Serial.println("[SecMon] Entering camera menu");
         _mode = MonitorMode::MENU;
         drawMenu();
@@ -233,7 +332,7 @@ private:
         _display->setCursor(10, 8);
         _display->print("Select Camera");
 
-        int rowH = 52;
+        int rowH = 40;   // reduced from 52
         int startY = 40;
         for (int i = 0; i < NUM_CAMERAS; i++) {
             int y = startY + i * rowH;
@@ -251,12 +350,12 @@ private:
 
 void handleMenuTouch(int x, int y) {
     int mappedX = (x /479.)*319.;
-    int rowH=52;
+    int rowH=40;
 
     Serial.printf("[handleMenuTouch] x=%d y=%d\n", x, y);
 
     for (int i = 0; i < NUM_CAMERAS; i++) {
-        int x0 = (319-52) - i * rowH;
+        int x0 = (319-rowH) - i * rowH;
         int x1 = x0 - rowH;
         Serial.printf("[comparing to] i=%d x=%d ... x0=%d to x=%d %s\n",i, mappedX, x0, x1, CAMERAS[i].name);
 
@@ -264,15 +363,24 @@ void handleMenuTouch(int x, int y) {
 
             Serial.print("selected: ");
             Serial.println(i);
+         
             selectCamera(i);
+            drawMenu();    // provides touch feedback
+            delay(500);
+            _display->clear();
+
+            _display->setFont(&fonts::Font0);   // reset from any proportional font
+            _display->setTextSize(2);
+            _display->setTextColor(COL_WHITE);  // black text, no background arg → transparent
+            _display->setCursor(480/2-100, 320/2-20);
+            _display->print("Switching Camera");
             return;
         }
     }
     Serial.println("nothing selected");
 
     // Tap outside rows → cancel, return to normal
-    _mode = MonitorMode::NORMAL;
-    _lastEventPoll = millis() - EVENT_INTERVAL;
+    _mode = MonitorMode::UPDATE1;
 }
 
     void selectCamera(int idx) {
@@ -280,47 +388,33 @@ void handleMenuTouch(int x, int y) {
         _camIdx = idx;
         _prefs.putInt(PREFS_CAM_KEY, _camIdx);
         _lastSnapshotTime = "";   // force redraw for new camera
-        _isStale          = false;
-        _mode             = MonitorMode::NORMAL;
-        _lastEventPoll    = millis() - EVENT_INTERVAL;  // fetch immediately
+        _mode             = MonitorMode::UPDATE1;
     }
 
     // ── Overlay rendering ─────────────────────────────────────────────────────
 
+    void drawModeLabel() {
+        _display->setFont(&fonts::Font0);   // reset from any proportional font
+        _display->setTextSize(2);
+        _display->setCursor(15, 15);
+        if (_mode==MonitorMode::UPDATE1) {
+            _display->setTextColor(COL_GREEN);  
+            _display->printf("60s Update");
+        }
+        else if (_mode==MonitorMode::UPDATE2) { 
+            _display->setTextColor(COL_ORANGE);  
+            _display->print("Fast Update");
+        }
+    }
+
+
     void drawOverlays() {
         drawModeLabel();
-        drawCameraLabel();
         if (_diskAlarm) drawDiskAlarm();
     }
 
-    // "Current" or "Stale" rotated vertically along the left edge
-    void drawModeLabel() {
-        // Draw a narrow vertical strip on the left edge
-        const char* label  = _isStale ? "Stale" : "Current";
-        uint16_t    colour = _isStale ? COL_RED : COL_ORANGE;
 
 
-    _display->setTextColor(colour);
-    _display->setTextSize(2);
-    _display->drawString(label, 10, 160, &fonts::FreeSans9pt7b);
-
-    }
-
-    // Camera name — small text, bottom-left
-    void drawCameraLabel() {
-
-    }
-
-    // Disk alarm — small red warning, bottom-right
-    void drawDiskAlarm() {
-        char buf[24];
-        snprintf(buf, sizeof(buf), "DISK %d%%", _diskUsedPct);
-        _display->setTextSize(1);
-        _display->setTextColor(COL_RED, COL_BLACK);
-        int tw = strlen(buf) * 6;   // approx 6px per char at size 1
-        _display->setCursor(DISP_W - tw - 4, DISP_H - 12);
-        _display->print(buf);
-    }
 
     // ── State ─────────────────────────────────────────────────────────────────
 
@@ -328,19 +422,16 @@ void handleMenuTouch(int x, int y) {
     JpegFetcher* _fetcher;
     Preferences  _prefs;
 
-    MonitorMode  _mode          = MonitorMode::NORMAL;
-    int          _camIdx        = DEFAULT_CAM;
+    MonitorMode  _mode              = MonitorMode::UPDATE1;
+    int          _camIdx            = DEFAULT_CAM;
 
-    // Normal mode
-    uint32_t     _lastEventPoll = 0;
-    String       _lastSnapshotTime = "";
-    bool         _isStale       = false;
+    uint32_t     _lastBurstPoll     = 0;
+    uint32_t     _lastEventCheck    = 0;
+    uint32_t     _update2Start      = 0;
+    uint32_t     _eventDisplayStart = 0;
 
-    // Burst mode
-    uint32_t     _burstStart    = 0;
-    uint32_t     _lastBurstPoll = 0;
+    String       _lastSnapshotTime  = "";   // event dedup key and ?last= param
 
-    // Disk health
-    bool         _diskAlarm     = false;
-    int          _diskUsedPct   = -1;
+    bool         _diskAlarm         = false;
+    int          _diskUsedPct       = -1;
 };
